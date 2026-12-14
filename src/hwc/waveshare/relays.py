@@ -111,20 +111,20 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
         signals_to_update = [
             i for i in self._signal_members if not i.__state__ == i.__new_state__
         ]
-        for signal in signals_to_update:
-            try:
-                relay_no = signal.get_hw_property_by_type(
+        with self._modbus:
+            for signal in signals_to_update:
+                try:
+                    relay_no = signal.get_hw_property_by_type(
+                        self._SIGNAL_PROPERTY_TYPE
+                    ).relay_no
+                except ValueError:
+                    continue
+                active_state = signal.get_hw_property_by_type(
                     self._SIGNAL_PROPERTY_TYPE
-                ).relay_no
-            except ValueError:
-                continue
-            active_state = signal.get_hw_property_by_type(
-                self._SIGNAL_PROPERTY_TYPE
-            ).active_state
-            new_state = (
-                signal.__new_state__ if active_state else not signal.__new_state__
-            )
-            with self._modbus:
+                ).active_state
+                new_state = (
+                    signal.__new_state__ if active_state else not signal.__new_state__
+                )
                 self._modbus.write_coil(
                     address=relay_no - 1, value=new_state, device_id=self._slave
                 )
