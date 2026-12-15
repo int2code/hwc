@@ -1,4 +1,4 @@
-pymodbus>=3.11
+pymodbus==3.16.3
 pyserial
 retry2
 numpy
