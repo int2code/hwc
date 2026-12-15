@@ -193,13 +193,13 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
     @retry(exceptions=ModbusException, tries=3, delay=1, jitter=(0.05, 0.25))
     def write_states(self) -> None:
         """Set all updated signal (relay) states to boards."""
-        relays_to_change = dict(self._get_relays_to_update())
         if self._write_all_relays:
+            relays_to_change = dict(self._get_relays_to_update())
             if relays_to_change:
                 self._set_all_relays_states(relays_to_change)
                 return
         else:
-            for address, new_state in relays_to_change.items():
+            for address, new_state in self._get_relays_to_update():
                 with self._modbus:
                     self._modbus.write_coil(
                         address=address, value=new_state, device_id=self._slave
