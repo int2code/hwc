@@ -73,9 +73,13 @@ class SignalPropertiesWaveShareEthMb(SignalProperties):
 class SignalEnginWaveShareEthMb(SignalsEngine):
     """WaveShare Modbus POE ETH Relay driver.
 
-    Every change writes all physical relays. Use one controller per board.
-    Read the board before a partial update to initialize unchanged outputs,
-    including any relays without a mapped signal.
+    By default, write only changed relays and read back the board using
+    the same connection. Partial updates work without an initial read.
+
+    Set write_all_relays=True to send one multi-coil request per update.
+    Use this only with exclusive control of the board. Unchanged relays,
+    including unmapped ones, are copied from the last read. Call read_states()
+    before the first partial update in this mode.
 
     https://www.waveshare.com/wiki/Modbus_POE_ETH_Relay_30CH
 
@@ -83,16 +87,19 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
 
     _SIGNAL_PROPERTY_TYPE = SignalPropertiesWaveShareEthMb
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments
         self,
         host_ip: str,
         port=4196,
         slave=1,
         number_of_relays: int = 30,
+        *,
+        write_all_relays: bool = False,
     ) -> None:
         super().__init__()
-        self._last_read: list[bool] = []
-        self._coils: dict[int, tuple[Signal, bool]] = {}
+        self._write_all_relays = write_all_relays
+        self._last_read: list[bool] | None = None
+        self._relays: list[tuple[Signal, SignalPropertiesWaveShareEthMb]] = []
         self._slave = slave
         self._number_of_relays = number_of_relays
         self._modbus = ModbusTcpClient(
@@ -102,18 +109,23 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
         )
 
     def associate_signal_members(self, signal_members: list[Signal]) -> None:
-        """Index physical coils once. Signal discovery order is alphabetical."""
-        coils = {}
+        """Resolve hardware properties once, ignoring signals for other engines."""
+        relays = []
+        relay_numbers = set()
         for signal in signal_members:
             try:
                 prop = signal.get_hw_property_by_type(self._SIGNAL_PROPERTY_TYPE)
             except ValueError:
                 continue
-            address = prop.relay_no - 1
-            if not 0 <= address < self._number_of_relays or address in coils:
-                raise ValueError(f"Invalid or duplicate relay number {prop.relay_no}")
-            coils[address] = (signal, prop.active_state)
-        self._coils = coils
+            if not 1 <= prop.relay_no <= self._number_of_relays:
+                raise ValueError(f"Invalid relay number {prop.relay_no}")
+            if self._write_all_relays and prop.relay_no in relay_numbers:
+                raise ValueError(f"Duplicate relay number {prop.relay_no}")
+            relay_numbers.add(prop.relay_no)
+            relays.append((signal, prop))
+
+        self._relays = relays
+        self._last_read = None
         super().associate_signal_members(signal_members)
 
     def _read_coils(self) -> list[bool]:
@@ -126,8 +138,8 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
 
     def _update_signals_state(self, bits: list[bool]) -> None:
         self._last_read = bits
-        for address, (signal, active) in self._coils.items():
-            signal.__state__ = bits[address] == active
+        for signal, prop in self._relays:
+            signal.__state__ = bits[prop.relay_no - 1] == prop.active_state
 
     @retry(exceptions=ModbusException, tries=3, delay=1, jitter=(0.05, 0.25))
     def read_states(self) -> None:
@@ -136,42 +148,65 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
             bits = self._read_coils()
         self._update_signals_state(bits)
 
-    def _pending_states(self) -> list[bool] | None:
-        if all(s.__state__ == s.__new_state__ for s, _ in self._coils.values()):
-            return None
+    def _pending_coils(self) -> dict[int, bool]:
+        """Convert requested logical changes to zero-based physical coil values."""
+        changes = {}
+        for signal, prop in self._relays:
+            if signal.__new_state__ != signal.__state__:
+                changes[prop.relay_no - 1] = signal.__new_state__ == prop.active_state
+        return changes
 
-        # A full initial assignment (e.g. bench reset) needs no prior read.
-        if not self._last_read and len(self._coils) != self._number_of_relays:
-            raise RuntimeError("Read the board before updating unmapped relays")
-        values = self._last_read.copy() or [False] * self._number_of_relays
-        for address, (signal, active) in self._coils.items():
-            if signal.__new_state__ is None:
-                raise RuntimeError("Read the board before a partial update")
-            values[address] = signal.__new_state__ == active
+    def _board_values(self, changes: dict[int, bool]) -> list[bool]:
+        if self._last_read is None:
+            if len(changes) != self._number_of_relays:
+                raise RuntimeError("Call read_states() before a partial update")
+            return [changes[address] for address in range(self._number_of_relays)]
+
+        values = self._last_read.copy()
+        for address, value in changes.items():
+            values[address] = value
         return values
+
+    def _write_board(self, values: list[bool]) -> None:
+        response = self._modbus.write_coils(
+            address=0, values=values, device_id=self._slave
+        )
+        if response.isError() or response.address != 0 or response.count != len(values):
+            raise ModbusIOException(f"Invalid board write acknowledgement: {response}")
+
+    def _write_changes(self, changes: dict[int, bool]) -> None:
+        for address, value in changes.items():
+            response = self._modbus.write_coil(
+                address=address, value=value, device_id=self._slave
+            )
+            if (
+                response.isError()
+                or response.address != address
+                or response.bits != [value]
+            ):
+                raise ModbusIOException(
+                    f"Invalid coil write acknowledgement: {response}"
+                )
 
     @retry(exceptions=ModbusException, tries=3, delay=1, jitter=(0.05, 0.25))
     def write_states(self) -> None:
-        """Write one complete board if changed, then refresh all states."""
-        values = self._pending_states()
+        """Write pending outputs and refresh all signals, even after a no-op."""
+        changes = self._pending_coils()
+        board = (
+            self._board_values(changes) if changes and self._write_all_relays else None
+        )
         with self._modbus:
-            if values is not None:
-                response = self._modbus.write_coils(
-                    address=0, values=values, device_id=self._slave
-                )
-                if (
-                    response.isError()
-                    or response.address != 0
-                    or response.count != self._number_of_relays
-                ):
-                    raise ModbusIOException(
-                        f"Invalid relay write acknowledgement: {response}"
-                    )
+            if board is not None:
+                self._write_board(board)
+            else:
+                self._write_changes(changes)
             bits = self._read_coils()
 
-        # Updating the signals clears pending changes, so verify first.
-        if values is not None and bits != values:
-            raise ModbusIOException(
-                f"Relay readback mismatch: expected {values}, got {bits}"
-            )
+        # Assigning signal.__state__ also clears its pending request.
+        expected = enumerate(board) if board is not None else changes.items()
+        for address, value in expected:
+            if bits[address] != value:
+                raise ModbusIOException(
+                    f"Relay {address + 1}: expected {value}, got {bits[address]}"
+                )
         self._update_signals_state(bits)
