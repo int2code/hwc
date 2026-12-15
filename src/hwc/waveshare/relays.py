@@ -73,9 +73,9 @@ class SignalPropertiesWaveShareEthMb(SignalProperties):
 class SignalEnginWaveShareEthMb(SignalsEngine):
     """Signals engine implementation for WaveShare Modbus Poe ETH Relay.
 
-    Set write_all_relays=True to write the entire board in one request. In order to perform the
-    entire board request, make sure to first call read_states() to initialize relay states to proper
-    values.
+    Each write updates the entire board in one request. Call read_states() before
+    changing a subset of relays. Unchanged relays use their last read values,
+    so a write can overwrite changes made by another controller.
 
     More information: https://www.waveshare.com/wiki/Modbus_POE_ETH_Relay
 
@@ -83,19 +83,12 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
 
     _SIGNAL_PROPERTY_TYPE = SignalPropertiesWaveShareEthMb
 
-    def __init__(  # pylint: disable=too-many-arguments
-        self,
-        host_ip: str,
-        port=4196,
-        slave=1,
-        number_of_relays: int = 30,
-        *,
-        write_all_relays: bool = False,
+    def __init__(
+        self, host_ip: str, port=4196, slave=1, number_of_relays: int = 30
     ) -> None:
         super().__init__()
         self._slave = slave
         self._number_of_relays = number_of_relays
-        self._write_all_relays = write_all_relays
         self._last_read: List[bool] = []
         self._modbus = ModbusTcpClient(
             host=host_ip,
@@ -173,8 +166,7 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
     def _update_signals_state(
         self, current_status: List[bool], signals: List["Signal"]
     ) -> None:
-        if self._write_all_relays:
-            self._last_read = current_status
+        self._last_read = current_status
         for signal in signals:
             try:
                 relay_no = signal.get_hw_property_by_type(
@@ -192,16 +184,9 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
 
     @retry(exceptions=ModbusException, tries=3, delay=1, jitter=(0.05, 0.25))
     def write_states(self) -> None:
-        """Set all updated signal (relay) states to boards."""
-        if self._write_all_relays:
-            relays_to_change = dict(self._get_relays_to_update())
-            if relays_to_change:
-                self._set_all_relays_states(relays_to_change)
-                return
+        """Write pending changes in one board request or refresh if unchanged."""
+        relays_to_change = dict(self._get_relays_to_update())
+        if relays_to_change:
+            self._set_all_relays_states(relays_to_change)
         else:
-            for address, new_state in self._get_relays_to_update():
-                with self._modbus:
-                    self._modbus.write_coil(
-                        address=address, value=new_state, device_id=self._slave
-                    )
-        self.read_states()
+            self.read_states()
