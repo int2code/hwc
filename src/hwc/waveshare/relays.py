@@ -52,7 +52,7 @@ Example configuration:
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Dict, Iterator, List, Literal, Tuple
 
 from pymodbus.client import ModbusTcpClient
 from pymodbus.exceptions import ModbusException, ModbusIOException
@@ -71,17 +71,13 @@ class SignalPropertiesWaveShareEthMb(SignalProperties):
 
 
 class SignalEnginWaveShareEthMb(SignalsEngine):
-    """WaveShare Modbus POE ETH Relay driver.
+    """Signals engine implementation for WaveShare Modbus Poe ETH Relay.
 
-    By default, write only changed relays and read back the board using
-    the same connection. Partial updates work without an initial read.
+    Set write_all_relays=True to write the entire board in one request. In order to perform the
+    entire board request, make sure to first call read_states() to initialize relay states to proper
+    values.
 
-    Set write_all_relays=True to send one multi-coil request per update.
-    Use this only with exclusive control of the board. Unchanged relays,
-    including unmapped ones, are copied from the last read. Call read_states()
-    before the first partial update in this mode.
-
-    https://www.waveshare.com/wiki/Modbus_POE_ETH_Relay_30CH
+    More information: https://www.waveshare.com/wiki/Modbus_POE_ETH_Relay
 
     """
 
@@ -97,116 +93,113 @@ class SignalEnginWaveShareEthMb(SignalsEngine):
         write_all_relays: bool = False,
     ) -> None:
         super().__init__()
-        self._write_all_relays = write_all_relays
-        self._last_read: list[bool] | None = None
-        self._relays: list[tuple[Signal, SignalPropertiesWaveShareEthMb]] = []
         self._slave = slave
         self._number_of_relays = number_of_relays
+        self._write_all_relays = write_all_relays
+        self._last_read: List[bool] = []
         self._modbus = ModbusTcpClient(
             host=host_ip,
             port=port,
             framer=FramerType.RTU,
         )
 
-    def associate_signal_members(self, signal_members: list[Signal]) -> None:
-        """Resolve hardware properties once, ignoring signals for other engines."""
-        relays = []
-        relay_numbers = set()
-        for signal in signal_members:
-            try:
-                prop = signal.get_hw_property_by_type(self._SIGNAL_PROPERTY_TYPE)
-            except ValueError:
-                continue
-            if not 1 <= prop.relay_no <= self._number_of_relays:
-                raise ValueError(f"Invalid relay number {prop.relay_no}")
-            if self._write_all_relays and prop.relay_no in relay_numbers:
-                raise ValueError(f"Duplicate relay number {prop.relay_no}")
-            relay_numbers.add(prop.relay_no)
-            relays.append((signal, prop))
-
-        self._relays = relays
-        self._last_read = None
-        super().associate_signal_members(signal_members)
-
-    def _read_coils(self) -> list[bool]:
-        response = self._modbus.read_coils(
-            address=0, count=self._number_of_relays, device_id=self._slave
-        )
-        if response.isError() or len(response.bits) < self._number_of_relays:
-            raise ModbusIOException(f"Invalid relay read: {response}")
-        return response.bits[: self._number_of_relays]
-
-    def _update_signals_state(self, bits: list[bool]) -> None:
-        self._last_read = bits
-        for signal, prop in self._relays:
-            signal.__state__ = bits[prop.relay_no - 1] == prop.active_state
-
     @retry(exceptions=ModbusException, tries=3, delay=1, jitter=(0.05, 0.25))
     def read_states(self) -> None:
         """Read all signal (relay) states from the board."""
         with self._modbus:
-            bits = self._read_coils()
-        self._update_signals_state(bits)
+            current_status = self._read_relays_states()
+        self._update_signals_state(current_status, self._signal_members)
 
-    def _pending_coils(self) -> dict[int, bool]:
-        """Convert requested logical changes to zero-based physical coil values."""
-        changes = {}
-        for signal, prop in self._relays:
-            if signal.__new_state__ != signal.__state__:
-                changes[prop.relay_no - 1] = signal.__new_state__ == prop.active_state
-        return changes
-
-    def _board_values(self, changes: dict[int, bool]) -> list[bool]:
-        if self._last_read is None:
-            if len(changes) != self._number_of_relays:
-                raise RuntimeError("Call read_states() before a partial update")
-            return [changes[address] for address in range(self._number_of_relays)]
-
-        values = self._last_read.copy()
-        for address, value in changes.items():
-            values[address] = value
-        return values
-
-    def _write_board(self, values: list[bool]) -> None:
-        response = self._modbus.write_coils(
-            address=0, values=values, device_id=self._slave
+    def _read_relays_states(self) -> List[bool]:
+        relays_state = self._modbus.read_coils(
+            address=0, count=self._number_of_relays, device_id=self._slave
         )
-        if response.isError() or response.address != 0 or response.count != len(values):
-            raise ModbusIOException(f"Invalid board write acknowledgement: {response}")
+        if isinstance(relays_state, ModbusIOException):
+            raise relays_state
+        if len(relays_state.bits) < self._number_of_relays:
+            raise ModbusIOException(
+                f"Invalid response received from modbus: {relays_state}"
+            )
 
-    def _write_changes(self, changes: dict[int, bool]) -> None:
-        for address, value in changes.items():
-            response = self._modbus.write_coil(
-                address=address, value=value, device_id=self._slave
+        return relays_state.bits[: self._number_of_relays]
+
+    def _get_relays_to_update(self) -> Iterator[Tuple[int, bool]]:
+        signals_to_update = [
+            i for i in self._signal_members if not i.__state__ == i.__new_state__
+        ]
+        for signal in signals_to_update:
+            try:
+                relay_no = signal.get_hw_property_by_type(
+                    self._SIGNAL_PROPERTY_TYPE
+                ).relay_no
+            except ValueError:
+                continue
+            active_state = signal.get_hw_property_by_type(
+                self._SIGNAL_PROPERTY_TYPE
+            ).active_state
+            new_state = (
+                signal.__new_state__ if active_state else not signal.__new_state__
+            )
+            yield relay_no - 1, new_state
+
+    def _set_all_relays_states(self, changes: Dict[int, bool]) -> None:
+        if not self._last_read and len(changes) != self._number_of_relays:
+            raise RuntimeError("The board state is unknown. Please call first read_states() so that "
+                               "all the relays are initialized with proper values.")
+
+        values = self._last_read.copy() or [False] * self._number_of_relays
+        for address, new_state in changes.items():
+            values[address] = new_state
+
+        with self._modbus:
+            response = self._modbus.write_coils(
+                address=0, values=values, device_id=self._slave
             )
             if (
                 response.isError()
-                or response.address != address
-                or response.bits != [value]
+                or response.address != 0
+                or response.count != len(values)
             ):
-                raise ModbusIOException(
-                    f"Invalid coil write acknowledgement: {response}"
-                )
+                raise ModbusIOException(f"Invalid relay write response: {response}")
+            current_status = self._read_relays_states()
+
+        # Updating the signals clears their requested states, so verify first.
+        if current_status != values:
+            raise ModbusIOException("Relay states do not match the requested values")
+        self._update_signals_state(current_status, self._signal_members)
+
+    def _update_signals_state(
+        self, current_status: List[bool], signals: List["Signal"]
+    ) -> None:
+        if self._write_all_relays:
+            self._last_read = current_status
+        for signal in signals:
+            try:
+                relay_no = signal.get_hw_property_by_type(
+                    self._SIGNAL_PROPERTY_TYPE
+                ).relay_no
+            except ValueError:
+                continue
+            active_state = signal.get_hw_property_by_type(
+                self._SIGNAL_PROPERTY_TYPE
+            ).active_state
+
+            state = current_status[relay_no - 1]
+            state = state if active_state else not state
+            signal.__state__ = state
 
     @retry(exceptions=ModbusException, tries=3, delay=1, jitter=(0.05, 0.25))
     def write_states(self) -> None:
-        """Write pending outputs and refresh all signals, even after a no-op."""
-        changes = self._pending_coils()
-        board = (
-            self._board_values(changes) if changes and self._write_all_relays else None
-        )
-        with self._modbus:
-            if board is not None:
-                self._write_board(board)
-            else:
-                self._write_changes(changes)
-            bits = self._read_coils()
-
-        # Assigning signal.__state__ also clears its pending request.
-        expected = enumerate(board) if board is not None else changes.items()
-        for address, value in expected:
-            if bits[address] != value:
-                raise ModbusIOException(
-                    f"Relay {address + 1}: expected {value}, got {bits[address]}"
-                )
-        self._update_signals_state(bits)
+        """Set all updated signal (relay) states to boards."""
+        if self._write_all_relays:
+            changes = dict(self._get_relays_to_update())
+            if changes:
+                self._set_all_relays_states(changes)
+                return
+        else:
+            for address, new_state in self._get_relays_to_update():
+                with self._modbus:
+                    self._modbus.write_coil(
+                        address=address, value=new_state, device_id=self._slave
+                    )
+        self.read_states()
